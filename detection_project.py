@@ -1,127 +1,112 @@
-# Test camera
-print("\nTesting camera...")
-test_frame = capture_frame()
-if test_frame is None:
-    print("Camera test failed")
-    exit()
-else:
-    print(f"Camera works! ({test_frame.shape[1]}x{test_frame.shape[0]} pixels)")
 
-# Setup GPIO for ultrasonic sensor
-sensor_active = setup_gpio()
+import cv2  # OpenCV for image processing
+import time  # For time operations and delays
+import subprocess  # To run system commands (camera commands)
+import os  # For file operations
+from ultralytics import YOLO  # YOLO object detection model
+from collections import Counter  # To count duplicate detections
+import pytesseract  # OCR for text detection
+import re  # Regular expressions for text cleaning
+import threading  # For running beeper in background
 
-# Start ultrasonic monitoring thread
-running = True  # Global flag to control thread
-ultrasonic_thread = None
-
-if sensor_active:
-    ultrasonic_thread = threading.Thread(target=ultrasonic_monitor, daemon=True)
-    ultrasonic_thread.start()
-    print("\nUltrasonic monitoring started in background")
-else:
-    print("\nUltrasonic sensor disabled")
-
-# Print status
-print("\n" + "="*60)
-print("SYSTEM RUNNING - Press Ctrl+C to stop")
-print("="*60)
-print(f"Model: {MODEL_NAME}")
-print(f"Detection Interval: {DETECTION_INTERVAL} seconds")
-print(f"OCR: {'Enabled' if OCR_ENABLED else 'Disabled'}")
-print(f"TTS: {'Enabled' if TTS_ENABLED else 'Disabled'}")
-print(f"Ultrasonic: {'Enabled' if sensor_active else 'Disabled'}")
-print("="*60 + "\n")
-
-# Initialize variables
-last_said = ""
-last_detection_time = time.time()
-detection_count = 0
-text_detection_count = 0
-
-# Main detection loop
+# Import GPIO for Raspberry Pi pins
 try:
-    while True:
-        current_time = time.time()
+    import RPi.GPIO as GPIO  # GPIO library for Raspberry Pi pins
+    GPIO_AVAILABLE = True
+except ImportError:
+    print("WARNING: RPi.GPIO not available - ultrasonic sensor disabled")
+    print("Install with: pip install RPi.GPIO")
+    GPIO_AVAILABLE = False
+
+# Print header
+print("="*60)
+print("Detection System + Ultrasonic Distance Sensor")
+print("="*60)
+
+# -------------------------
+# ULTRASONIC SENSOR CONFIGURATION
+# -------------------------
+ULTRASONIC_ENABLED = True  # Set to False to disable ultrasonic sensor
+
+# GPIO Pin Numbers (BCM mode)
+TRIG_PIN = 23  # GPIO 23 - Trigger pin (sends ultrasonic pulse)
+ECHO_PIN = 24  # GPIO 24 - Echo pin (receives reflected pulse)
+BUZZER_PIN = 25  # GPIO 25 - Buzzer/Speaker pin (makes beeping sound)
+
+# Distance settings
+WARNING_DISTANCE = 100  # centimeters (1 meter) - start beeping below this
+MIN_DISTANCE = 20  # centimeters - minimum reliable distance
+MAX_DISTANCE = 400  # centimeters - maximum sensor range
+
+# Beeping settings
+BEEP_DURATION = 0.1  # seconds - how long each beep lasts
+MIN_BEEP_INTERVAL = 0.2  # seconds - fastest beeping (when very close)
+MAX_BEEP_INTERVAL = 2.0  # seconds - slowest beeping (at warning distance)
+
+# -------------------------
+# CAMERA DETECTION CONFIGURATION
+# -------------------------
+MODEL_NAME = "yolov8n.pt"  # YOLO model file
+FRAME_WIDTH = 640  # Camera image width
+FRAME_HEIGHT = 480  # Camera image height
+CONFIDENCE_THRESHOLD = 0.5  # Minimum confidence for detections
+DETECTION_INTERVAL = 3.0  # Seconds between object detections
+OCR_ENABLED = True  # Enable text detection
+TTS_ENABLED = True  # Enable text-to-speech
+
+# -------------------------
+# FUNCTION: Setup GPIO pins
+# -------------------------
+def setup_gpio():
+    """
+    Initialize GPIO pins for ultrasonic sensor and buzzer
+    Returns: True if successful, False if failed
+    """
+    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
+        return False
+    
+    try:
+        GPIO.setmode(GPIO.BCM)  # Use BCM pin numbering
+        GPIO.setwarnings(False)  # Disable warnings
         
-        if current_time - last_detection_time >= DETECTION_INTERVAL:
-            detection_start = time.time()
-            detection_count += 1
-            
-            print(f"\nDetection #{detection_count}...")
-            
-            frame = capture_frame()
-            
-            if frame is None:
-                print("Failed to capture image, retrying...")
-                time.sleep(1)
-                continue
-            
-            detected = []
-            
-            # YOLO detection
-            results = model.predict(
-                frame,
-                verbose=False,
-                conf=CONFIDENCE_THRESHOLD,
-                device='cpu'
-            )
-            
-            names = results[0].names
-            seen = set()
-            
-            for box in results[0].boxes:
-                cls = int(box.cls[0])
-                label = names[cls]
-                if label not in seen:
-                    detected.append(label)
-                    seen.add(label)
-            
-            # OCR detection
-            text_detected = ""
-            has_text = False
-            
-            if OCR_ENABLED and (detection_count % 2 == 0):
-                text_detected = detect_text(frame)
-                if text_detected:
-                    detected.append("text")
-                    has_text = True
-                    text_detection_count += 1
-                else:
-                    if text_detection_count > 0:
-                        text_detection_count -= 1
-            
-            if not has_text and "text" in last_said:
-                if text_detection_count == 0:
-                    last_said = ""
-            
-            # Process results
-            if detected:
-                counted = Counter(detected)
-                text_parts = []
-                
-                for obj, count in counted.items():
-                    if obj == "text":
-                        if text_detected:
-                            text_parts.append(f"text saying {text_detected}")
-                        else:
-                            text_parts.append("some text")
-                    elif count > 1:
-                        text_parts.append(f"{count} {obj}s")
-                    else:
-                        text_parts.append(obj)
-                
-                final_text = ", ".join(text_parts)
-                comparison_key = ", ".join(sorted(text_parts))
-                
-                if comparison_key != last_said:
-                    processing_time = time.time() - detection_start
-                    print(f"DETECTED [{time.strftime('%H:%M:%S')}]: {final_text} ({processing_time:.2f}s)")
-                    
-                    if text_detected:
-                        print(f"   Text content: '{text_detected}'")
-                    
-                    speak(f"I see {final_text}")
-                    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
+        # Setup ultrasonic sensor pins
+        GPIO.setup(TRIG_PIN, GPIO.OUT)  # Trigger pin as output
+        GPIO.setup(ECHO_PIN, GPIO.IN)  # Echo pin as input
+        
+        # Setup buzzer pin
+        GPIO.setup(BUZZER_PIN, GPIO.OUT)  # Buzzer as output
+        
+        # Initialize pins to LOW (off)
+        GPIO.output(TRIG_PIN, False)
+        GPIO.output(BUZZER_PIN, False)
+        
+        time.sleep(0.1)  # Let sensor settle
+        print("Ultrasonic sensor initialized successfully")
+        print(f"  Trigger Pin: GPIO {TRIG_PIN}")
+        print(f"  Echo Pin: GPIO {ECHO_PIN}")
+        print(f"  Buzzer Pin: GPIO {BUZZER_PIN}")
+        print(f"  Warning Distance: {WARNING_DISTANCE}cm (1 meter)")
+        return True
+    except Exception as e:
+        print(f"Failed to initialize GPIO: {e}")
+        return False
+
+# -------------------------
+# FUNCTION: Measure distance
+# -------------------------
+def get_distance():
+    """
+    Measures distance using ultrasonic sensor
+    Returns: Distance in centimeters, or 999 if error/timeout
+    
+    How it works:
+    1. Send 10 microsecond pulse to trigger pin
+    2. Sensor sends ultrasonic pulse
+    3. Pulse reflects off object and returns to echo pin
+    4. Measure time between send and receive
+    5. Distance = (time * speed_of_sound) / 2
+    """
+    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
         return 999  # Return "far away" if sensor disabled
     
     try:
@@ -385,7 +370,8 @@ try:
 except Exception as e:
     print(f"Error loading model: {e}")
     exit()
-    # Test camera
+
+# Test camera
 print("\nTesting camera...")
 test_frame = capture_frame()
 if test_frame is None:
