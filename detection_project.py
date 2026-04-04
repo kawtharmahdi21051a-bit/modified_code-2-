@@ -1,533 +1,451 @@
+import os
+import time
+import subprocess
+import threading
+import queue
+import numpy as np
+import pytesseract
+import cv2
+from ultralytics import YOLO
+from picamera2 import Picamera2
+import RPi.GPIO as GPIO
+import bluetooth
 
-import cv2  # OpenCV for image processing
-import time  # For time operations and delays
-import subprocess  # To run system commands (camera commands)
-import os  # For file operations
-from ultralytics import YOLO  # YOLO object detection model
-from collections import Counter  # To count duplicate detections
-import pytesseract  # OCR for text detection
-import re  # Regular expressions for text cleaning
-import threading  # For running beeper in background
+# ── Audio environment ──────────────────────────────────────────────
+os.environ["AUDIODEV"]        = "hw:0,0"
+os.environ["SDL_AUDIODRIVER"] = "alsa"
+os.environ["DISPLAY"]         = ""
 
-# Import GPIO for Raspberry Pi pins
-try:
-    import RPi.GPIO as GPIO  # GPIO library for Raspberry Pi pins
-    GPIO_AVAILABLE = True
-except ImportError:
-    print("WARNING: RPi.GPIO not available - ultrasonic sensor disabled")
-    print("Install with: pip install RPi.GPIO")
-    GPIO_AVAILABLE = False
+  SETTINGS — edit only here
+RAME_WIDTH     = 640
+FRAME_HEIGHT    = 480
+CONF_THRESHOLD  = 0.35
+DETECTION_DELAY = 3.5        # seconds between close-object alerts
+FAR_DELAY       = 7.0        # seconds between far-object alerts
+OCR_DELAY       = 8.0        # seconds between OCR reads
+MODEL_PATH      = "/home/kawther/yolov8n-oiv7_openvino_model"
 
-# Print header
-print("="*60)
-print("Detection System + Ultrasonic Distance Sensor")
-print("="*60)
+PANIC_PIN       = 17         # GPIO BCM pin number
+PANIC_COOLDOWN  = 30         # seconds before panic can fire again
 
-# -------------------------
-# ULTRASONIC SENSOR CONFIGURATION
-# -------------------------
-ULTRASONIC_ENABLED = True  # Set to False to disable ultrasonic sensor
+  DISTANCE THRESHOLDS  (bounding-box area in pixels)
+#  Larger number = object must be bigger (closer) to trigger alert
+ISTANCE_THRESHOLDS = {
+    "person": 5000,       "boy": 5000,        "girl": 5000,
+    "man": 5000,          "woman": 5000,       "human body": 5000,
+    "car": 12000,         "truck": 18000,      "bus": 18000,
+    "motorcycle": 6000,   "bicycle": 5000,
+    "train": 20000,       "taxi": 12000,       "van": 15000,
+    "traffic light": 3000,"stop sign": 3000,
+    "traffic sign": 3000, "parking meter": 2000,
+    "chair": 4000,        "table": 6000,       "door": 5000,
+    "stairs": 5000,       "couch": 6000,       "ladder": 4000,
+    "window": 4000,       "wheelchair": 5000,
+    "cat": 3000,          "dog": 3000,         "horse": 8000,
+    "bear": 8000,         "elephant": 12000,
+}
 
-# GPIO Pin Numbers (BCM mode)
-TRIG_PIN = 23  # GPIO 23 - Trigger pin (sends ultrasonic pulse)
-ECHO_PIN = 24  # GPIO 24 - Echo pin (receives reflected pulse)
-BUZZER_PIN = 25  # GPIO 25 - Buzzer/Speaker pin (makes beeping sound)
+  SPEECH — two priority queues
+#  _urgent_queue → close objects + panic  (spoken first always)
+#  _normal_queue → far objects + OCR      (spoken when urgent empty)
+urgent_queue = queue.Queue(maxsize=3)
+_normal_queue = queue.Queue(maxsize=5)
 
-# Distance settings
-WARNING_DISTANCE = 100  # centimeters (1 meter) - start beeping below this
-MIN_DISTANCE = 20  # centimeters - minimum reliable distance
-MAX_DISTANCE = 400  # centimeters - maximum sensor range
+def _speech_worker():
+    """Single worker thread — drains urgent before normal."""
+    while True:
+        text   = None
+        source = None
 
-# Beeping settings
-BEEP_DURATION = 0.1  # seconds - how long each beep lasts
-MIN_BEEP_INTERVAL = 0.2  # seconds - fastest beeping (when very close)
-MAX_BEEP_INTERVAL = 2.0  # seconds - slowest beeping (at warning distance)
+        # Always check urgent first
+        try:
+            text   = _urgent_queue.get_nowait()
+            source = _urgent_queue
+        except queue.Empty:
+            try:
+                text   = _normal_queue.get_nowait()
+                source = _normal_queue
+            except queue.Empty:
+                time.sleep(0.05)
+                continue
 
-# -------------------------
-# CAMERA DETECTION CONFIGURATION
-# -------------------------
-MODEL_NAME = "yolov8n.pt"  # YOLO model file
-FRAME_WIDTH = 640  # Camera image width
-FRAME_HEIGHT = 480  # Camera image height
-CONFIDENCE_THRESHOLD = 0.5  # Minimum confidence for detections
-DETECTION_INTERVAL = 3.0  # Seconds between object detections
-OCR_ENABLED = True  # Enable text detection
-TTS_ENABLED = True  # Enable text-to-speech
+        if text is None:
+            break   # shutdown signal
 
-# -------------------------
-# FUNCTION: Setup GPIO pins
-# -------------------------
-def setup_gpio():
+        try:
+            proc = subprocess.Popen(
+                ["espeak", "-s", "150", "-a", "200", "--stdout", text],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL
+            )
+            audio_data, _ = proc.communicate()
+            if audio_data:
+                aplay = subprocess.Popen(
+                    ["aplay", "-q", "-"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                aplay.communicate(input=audio_data)
+        except Exception as e:
+            print(f"[SPEECH] Error: {e}")
+        finally:
+            source.task_done()
+
+threading.Thread(
+    target=_speech_worker, daemon=True, name="speech_worker"
+).start()
+
+def speak(text: str, urgent: bool = False):
     """
-    Initialize GPIO pins for ultrasonic sensor and buzzer
-    Returns: True if successful, False if failed
+    urgent=True  → close objects and panic alerts (high priority)
+    urgent=False → far objects and OCR (low priority)
+    Drops silently if the target queue is full.
     """
-    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
-        return False
-    
-    try:
-        GPIO.setmode(GPIO.BCM)  # Use BCM pin numbering
-        GPIO.setwarnings(False)  # Disable warnings
-        
-        # Setup ultrasonic sensor pins
-        GPIO.setup(TRIG_PIN, GPIO.OUT)  # Trigger pin as output
-        GPIO.setup(ECHO_PIN, GPIO.IN)  # Echo pin as input
-        
-        # Setup buzzer pin
-        GPIO.setup(BUZZER_PIN, GPIO.OUT)  # Buzzer as output
-        
-        # Initialize pins to LOW (off)
-        GPIO.output(TRIG_PIN, False)
-        GPIO.output(BUZZER_PIN, False)
-        
-        time.sleep(0.1)  # Let sensor settle
-        print("Ultrasonic sensor initialized successfully")
-        print(f"  Trigger Pin: GPIO {TRIG_PIN}")
-        print(f"  Echo Pin: GPIO {ECHO_PIN}")
-        print(f"  Buzzer Pin: GPIO {BUZZER_PIN}")
-        print(f"  Warning Distance: {WARNING_DISTANCE}cm (1 meter)")
-        return True
-    except Exception as e:
-        print(f"Failed to initialize GPIO: {e}")
-        return False
-
-# -------------------------
-# FUNCTION: Measure distance
-# -------------------------
-def get_distance():
-    """
-    Measures distance using ultrasonic sensor
-    Returns: Distance in centimeters, or 999 if error/timeout
-    
-    How it works:
-    1. Send 10 microsecond pulse to trigger pin
-    2. Sensor sends ultrasonic pulse
-    3. Pulse reflects off object and returns to echo pin
-    4. Measure time between send and receive
-    5. Distance = (time * speed_of_sound) / 2
-    """
-    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
-        return 999  # Return "far away" if sensor disabled
-    
-    try:
-        # Send 10us pulse to trigger pin
-        GPIO.output(TRIG_PIN, True)
-        time.sleep(0.00001)  # 10 microseconds
-        GPIO.output(TRIG_PIN, False)
-        
-        # Wait for echo pin to go HIGH (pulse sent)
-        pulse_start = time.time()
-        timeout = pulse_start + 0.1  # 100ms timeout
-        
-        while GPIO.input(ECHO_PIN) == 0:
-            pulse_start = time.time()
-            if pulse_start > timeout:
-                return 999  # Timeout = very far or error
-        
-        # Wait for echo pin to go LOW (pulse received)
-        pulse_end = time.time()
-        timeout = pulse_end + 0.1  # 100ms timeout
-        
-        while GPIO.input(ECHO_PIN) == 1:
-            pulse_end = time.time()
-            if pulse_end > timeout:
-                return 999  # Timeout
-        
-        # Calculate distance
-        # Speed of sound = 34300 cm/s
-        # Divide by 2 because sound travels to object and back
-        pulse_duration = pulse_end - pulse_start
-        distance = pulse_duration * 17150  # (34300 / 2)
-        distance = round(distance, 1)  # Round to 1 decimal place
-        
-        # Validate distance is in reasonable range
-        if distance < MIN_DISTANCE or distance > MAX_DISTANCE:
-            return 999  # Out of range
-        
-        return distance
-    except Exception as e:
-        print(f"Ultrasonic error: {e}")
-        return 999
-
-# -------------------------
-# FUNCTION: Make beep sound
-# -------------------------
-def beep(duration=BEEP_DURATION):
-    """
-    Makes a beep sound using the buzzer
-    Args:
-        duration: How long to beep in seconds
-    """
-    if not GPIO_AVAILABLE or not ULTRASONIC_ENABLED:
+    if not text:
         return
-    
+    target = _urgent_queue if urgent else _normal_queue
     try:
-        GPIO.output(BUZZER_PIN, True)  # Turn buzzer ON
-        time.sleep(duration)  # Wait
-        GPIO.output(BUZZER_PIN, False)  # Turn buzzer OFF
-    except:
+        target.put_nowait(text)
+    except queue.Full:
         pass
 
-# -------------------------
-# FUNCTION: Calculate beep interval based on distance
-# -------------------------
-def calculate_beep_interval(distance):
-    """
-    Calculates how often to beep based on distance
-    Closer = faster beeping
-    Farther = slower beeping
-    
-    Args:
-        distance: Distance in centimeters
-    Returns: Interval between beeps in seconds
-    """
-    if distance >= WARNING_DISTANCE:
-        return None  # Too far, no beeping
-    
-    # Linear interpolation between MIN and MAX intervals
-    # Close (20cm) -> fast beeping (0.2s)
-    # Far (100cm) -> slow beeping (2.0s)
-    ratio = (distance - MIN_DISTANCE) / (WARNING_DISTANCE - MIN_DISTANCE)
-    interval = MIN_BEEP_INTERVAL + (ratio * (MAX_BEEP_INTERVAL - MIN_BEEP_INTERVAL))
-    
-    return max(MIN_BEEP_INTERVAL, min(MAX_BEEP_INTERVAL, interval))
+  #OCR
+_last_ocr_said = ""
 
-# -------------------------
-# FUNCTION: Ultrasonic monitoring thread
-# -------------------------
-def ultrasonic_monitor():
-    """
-    Runs in background thread
-    Continuously monitors distance and beeps when object is close
-    This runs independently from the camera detection
-    """
-    last_beep_time = 0
-    
-    while running:  # Global variable, set to False to stop thread
-        try:
-            # Measure current distance
-            distance = get_distance()
-            
-            # Calculate beep interval for this distance
-            beep_interval = calculate_beep_interval(distance)
-            
-            # If object is within warning distance
-            if beep_interval is not None:
-                current_time = time.time()
-                
-                # Check if enough time passed since last beep
-                if current_time - last_beep_time >= beep_interval:
-                    # Make beep sound
-                    beep()
-                    last_beep_time = current_time
-                    
-                    # Print distance (optional, can comment out)
-                    print(f"  [Ultrasonic] Object at {distance:.1f}cm - BEEPING")
-            
-            # Small delay before next measurement
-            time.sleep(0.05)  # Check 20 times per second
-            
-        except Exception as e:
-            print(f"Ultrasonic thread error: {e}")
-            time.sleep(1)
+def get_text(frame):
+    """Extract readable text from frame. Returns None if nothing new found."""
+    global _last_ocr_said
+    gray       = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+    brightness = np.mean(gray)
 
-# -------------------------
-# CAMERA FUNCTIONS (same as before)
-# -------------------------
-
-def find_camera_command():
-    """Discovers which camera command is available"""
-    commands = ['rpicam-still', 'libcamera-still', 'raspistill']
-    
-    print("\nSearching for camera command...")
-    
-    for cmd in commands:
-        try:
-            result = subprocess.run(['which', cmd], 
-                                  capture_output=True,
-                                  text=True,
-                                  timeout=2)
-            
-            if result.returncode == 0 and result.stdout.strip():
-                path = result.stdout.strip()
-                print(f"Found camera command: {cmd}")
-                print(f"   Path: {path}")
-                
-                test = subprocess.run([cmd, '--version'], 
-                                    capture_output=True,
-                                    timeout=2)
-                
-                if test.returncode == 0:
-                    print(f"   Command works!")
-                    return cmd
-                    
-        except subprocess.TimeoutExpired:
-            print(f"   {cmd} timed out")
-        except Exception as e:
-            print(f"   {cmd}: {e}")
-            continue
-    
-    print("\nERROR: No working camera command found!")
-    return None
-
-def speak(text):
-    """Speaks text using espeak"""
-    if not TTS_ENABLED:
-        return
-    
-    print(f"Speaking: {text}")
-    
-    try:
-        subprocess.run(['espeak', '-s', '150', text], 
-                      stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL,
-                      check=False)
-    except:
-        pass
-
-def capture_frame():
-    """Captures image from Pi Camera"""
-    temp_file = 'temp_frame.jpg'
-    
-    try:
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
-        
-        if CAMERA_CMD == 'raspistill':
-            cmd = [
-                'raspistill',
-                '-o', temp_file,
-                '-w', str(FRAME_WIDTH),
-                '-h', str(FRAME_HEIGHT),
-                '-t', '500',
-                '-n'
-            ]
-        else:
-            cmd = [
-                CAMERA_CMD,
-                '-o', temp_file,
-                '--width', str(FRAME_WIDTH),
-                '--height', str(FRAME_HEIGHT),
-                '--timeout', '500',
-                '-n'
-            ]
-        
-        result = subprocess.run(cmd, 
-                              capture_output=True,
-                              timeout=3)
-        
-        if result.returncode != 0:
-            return None
-        
-        if os.path.exists(temp_file):
-            frame = cv2.imread(temp_file)
-            return frame
-        else:
-            return None
-            
-    except:
+    # Skip too dark or too bright frames
+    if brightness < 50 or brightness > 210:
         return None
 
-def clean_text(text):
-    """Cleans OCR text"""
-    text = re.sub(r'[^a-zA-Z0-9\s]', '', text)
-    text = ' '.join(text.split())
-    if len(text) >= 4 and any(c.isalpha() for c in text):
-        return text
-    return ""
-
-def detect_text(frame):
-    """Detects text in image using OCR"""
-    if not OCR_ENABLED:
-        return ""
-    
+    resized = cv2.resize(gray, None, fx=2.0, fy=2.0,
+                         interpolation=cv2.INTER_CUBIC)
+    _, binary = cv2.threshold(resized, 0, 255,
+                               cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     try:
-        h, w = frame.shape[:2]
-        roi = frame[h//3:2*h//3, w//3:2*w//3]
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        _, binary = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
-        text = pytesseract.image_to_string(binary, config='--psm 6').strip()
-        return clean_text(text)
-    except:
-        return ""
+        data = pytesseract.image_to_data(
+            binary,
+            config="--oem 3 --psm 6 -l eng",
+            output_type=pytesseract.Output.DICT
+        )
+    except Exception:
+        return None
 
-# -------------------------
-# MAIN PROGRAM
-# -------------------------
+    words = []
+    for i in range(len(data["text"])):
+        conf = int(data["conf"][i])
+        word = str(data["text"][i]).strip()
+        if conf < 85 or len(word) < 3:
+            continue
+        if sum(c.isalpha() for c in word) < 3:
+            continue
+        if not word.isascii():
+            continue
+        words.append(word)
 
-# Find camera command
-CAMERA_CMD = find_camera_command()
-if CAMERA_CMD is None:
-    print("\nCannot continue without camera")
-    exit()
+    if not words:
+        return None
 
-# Load YOLO model
-print("\nLoading YOLO model...")
-try:
-    model = YOLO(MODEL_NAME)
-    model.to('cpu')
-    print("Model ready")
-except Exception as e:
-    print(f"Error loading model: {e}")
-    exit()
+    text = " ".join(words[:4])
+    if text == _last_ocr_said:
+        return None     # don't repeat the same sign
+    _last_ocr_said = text
+    return text
 
-# Test camera
-print("\nTesting camera...")
-test_frame = capture_frame()
-if test_frame is None:
-    print("Camera test failed")
-    exit()
-else:
-    print(f"Camera works! ({test_frame.shape[1]}x{test_frame.shape[0]} pixels)")
+#  BLUETOOTH — Pi is SERVER, phone is CLIENT
 
-# Setup GPIO for ultrasonic sensor
-sensor_active = setup_gpio()
+_bt_client_sock = None   # the connected phone socket
+_bt_lock        = threading.Lock()
+_bt_server_sock = None   # the listening server socket
 
-# Start ultrasonic monitoring thread
-running = True  # Global flag to control thread
-ultrasonic_thread = None
+def _bt_server_loop():
+    """
+    Runs forever in background.
+    Accepts phone connection, monitors it, cleans up on disconnect.
+    """
+    global _bt_client_sock, _bt_server_sock
 
-if sensor_active:
-    ultrasonic_thread = threading.Thread(target=ultrasonic_monitor, daemon=True)
-    ultrasonic_thread.start()
-    print("\nUltrasonic monitoring started in background")
-else:
-    print("\nUltrasonic sensor disabled")
+    # Create and bind the server socket once
+    try:
+        server_sock = bluetooth.BluetoothSocket(bluetooth.RFCOMM)
+        server_sock.bind(("", bluetooth.PORT_ANY))
+        server_sock.listen(1)
+        port = server_sock.getsockname()[1]
+        _bt_server_sock = server_sock
 
-# Print status
-print("\n" + "="*60)
-print("SYSTEM RUNNING - Press Ctrl+C to stop")
-print("="*60)
-print(f"Model: {MODEL_NAME}")
-print(f"Detection Interval: {DETECTION_INTERVAL} seconds")
-print(f"OCR: {'Enabled' if OCR_ENABLED else 'Disabled'}")
-print(f"TTS: {'Enabled' if TTS_ENABLED else 'Disabled'}")
-print(f"Ultrasonic: {'Enabled' if sensor_active else 'Disabled'}")
-print("="*60 + "\n")
+        # Advertise so phone can find Pi by name
+        bluetooth.advertise_service(
+            server_sock,
+            "VisionAssistant",
+            service_classes=[bluetooth.SERIAL_PORT_CLASS],
+            profiles=[bluetooth.SERIAL_PORT_PROFILE]
+        )
+        print(f"[BT] ✅ Server ready on RFCOMM port {port} — waiting for phone...")
+        speak("Bluetooth ready. Waiting for phone connection.", urgent=False)
 
-# Initialize variables
-last_said = ""
-last_detection_time = time.time()
-detection_count = 0
-text_detection_count = 0
+    except Exception as e:
+        print(f"[BT] ❌ Failed to start server: {e}")
+        speak("Bluetooth server failed to start.", urgent=True)
+        return
 
-# Main detection loop
+    # Accept connections loop
+    while True:
+        client_sock = None
+        try:
+            print("[BT] Waiting for phone to connect...")
+            client_sock, client_info = server_sock.accept()
+            print(f"[BT] ✅ Phone connected from {client_info}")
+            speak("Phone connected.", urgent=True)
+
+            with _bt_lock:
+                _bt_client_sock = client_sock
+
+            # Monitor — block here until phone disconnects
+            while True:
+                try:
+                    data = client_sock.recv(1)
+                    if not data:
+                        break   # clean disconnect
+                except Exception:
+                    break       # error or forced disconnect
+
+            print("[BT] Phone disconnected.")
+            speak("Phone disconnected. Waiting to reconnect.", urgent=False)
+
+        except Exception as e:
+            print(f"[BT] Connection error: {e}")
+
+        finally:
+            with _bt_lock:
+                _bt_client_sock = None
+            if client_sock:
+                try:
+                    client_sock.close()
+                except Exception:
+                    pass
+
+        # Small pause before accepting next connection
+        time.sleep(1)
+
+def _bt_send(message: str):
+    """Send a message to the connected phone. Used for PANIC."""
+    with _bt_lock:
+        sock = _bt_client_sock
+    if sock is None:
+        print("[BT] ❌ Phone not connected — cannot send PANIC")
+        speak("Warning. Phone not connected. Panic alert not sent.", urgent=True)
+        return
+    try:
+        sock.send(message)
+        print(f"[BT] ✅ Sent to phone: {message}")
+    except Exception as e:
+        print(f"[BT] ❌ Send failed: {e}")
+        with _bt_lock:
+            _bt_client_sock = None
+
+#  PANIC BUTTON
+_last_panic_time = 0
+
+def send_panic():
+    global _last_panic_time
+    now = time.time()
+    if now - _last_panic_time < PANIC_COOLDOWN:
+        remaining = int(PANIC_COOLDOWN - (now - _last_panic_time))
+        print(f"[PANIC] Cooldown active — {remaining}s remaining")
+        return
+    _last_panic_time = now
+    print("[PANIC] ⚡ PANIC triggered!")
+    speak("Emergency alert sent. Help is on the way.", urgent=True)
+    threading.Thread(
+        target=_bt_send,
+        args=("PANIC",),
+        daemon=True,
+        name="panic_send"
+    ).start()
+
+def _panic_gpio_callback(channel):
+    print("[PANIC] ⚡ Button pressed!")
+    send_panic()
+#  GPIO SETUP
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(PANIC_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+GPIO.add_event_detect(
+    PANIC_PIN,
+    GPIO.FALLING,
+    callback=_panic_gpio_callback,
+    bouncetime=2000
+)
+print(f"✅ Panic button ready — GPIO {PANIC_PIN} (BCM) → Button → GND")
+
+#  LOAD MODEL
+print("Loading YOLO model...")
+model = YOLO(MODEL_PATH, task="detect")
+print(f"✅ Model loaded — {len(model.names)} classes")
+
+#  CAMERA
+print("Starting camera...")
+picam2 = Picamera2()
+picam2.configure(picam2.create_preview_configuration(
+    main={"format": "RGB888", "size": (FRAME_WIDTH, FRAME_HEIGHT)},
+    controls={"FrameRate": 30, "AeEnable": True, "AwbEnable": True}
+))
+picam2.start()
+time.sleep(2)
+print("✅ Camera ready!\n")
+
+# ── Start Bluetooth server in background ───────────────────
+threading.Thread(
+    target=_bt_server_loop, daemon=True, name="bt_server"
+).start()
+
+speak("System ready.", urgent=True)
+
+#  MAIN LOOP
+last_close_time = 0    # last time a close-object alert was spoken
+last_far_time   = 0    # last time a far-object alert was spoken
+last_ocr_time   = 0    # last time OCR was spoken
+last_close_msg  = ""   # last close alert text (to avoid repeating)
+last_far_msg    = ""   # last far alert text
+frame_count     = 0
+results         = None
+
 try:
     while True:
-        current_time = time.time()
-        
-        if current_time - last_detection_time >= DETECTION_INTERVAL:
-            detection_start = time.time()
-            detection_count += 1
-            
-            print(f"\nDetection #{detection_count}...")
-            
-            frame = capture_frame()
-            
-            if frame is None:
-                print("Failed to capture image, retrying...")
-                time.sleep(1)
-                continue
-            
-            detected = []
-            
-            # YOLO detection
-            results = model.predict(
-                frame,
-                verbose=False,
-                conf=CONFIDENCE_THRESHOLD,
-                device='cpu'
-            )
-            
-            names = results[0].names
-            seen = set()
-            
-            for box in results[0].boxes:
-                cls = int(box.cls[0])
-                label = names[cls]
-                if label not in seen:
-                    detected.append(label)
-                    seen.add(label)
-            
-            # OCR detection
-            text_detected = ""
-            has_text = False
-            
-            if OCR_ENABLED and (detection_count % 2 == 0):
-                text_detected = detect_text(frame)
-                if text_detected:
-                    detected.append("text")
-                    has_text = True
-                    text_detection_count += 1
-                else:
-                    if text_detection_count > 0:
-                        text_detection_count -= 1
-            
-            if not has_text and "text" in last_said:
-                if text_detection_count == 0:
-                    last_said = ""
-            
-            # Process results
-            if detected:
-                counted = Counter(detected)
-                text_parts = []
-                
-                for obj, count in counted.items():
-                    if obj == "text":
-                        if text_detected:
-                            text_parts.append(f"text saying {text_detected}")
-                        else:
-                            text_parts.append("some text")
-                    elif count > 1:
-                        text_parts.append(f"{count} {obj}s")
-                    else:
-                        text_parts.append(obj)
-                
-                final_text = ", ".join(text_parts)
-                comparison_key = ", ".join(sorted(text_parts))
-                
-                if comparison_key != last_said:
-                    processing_time = time.time() - detection_start
-                    print(f"DETECTED [{time.strftime('%H:%M:%S')}]: {final_text} ({processing_time:.2f}s)")
-                    
-                    if text_detected:
-                        print(f"   Text content: '{text_detected}'")
-                    
-                    speak(f"I see {final_text}")
-                    last_said = comparison_key
-                else:
-                    print(f"Same as before")
+        frame        = picam2.capture_array()
+        frame_count += 1
+        now          = time.time()
+
+        # ── Run YOLO every 3rd frame (saves CPU on Pi 4) ──
+        if frame_count % 3 != 0:
+            continue
+
+        results = model.predict(
+            source=frame,
+            imgsz=320,
+            device="cpu",
+            conf=CONF_THRESHOLD,
+            verbose=False
+        )
+
+        close_alerts = []   # objects that are dangerously close
+        far_alerts   = []   # objects detected but far away
+        seen_keys    = set()
+
+        for box in results[0].boxes:
+            cls_id          = int(box.cls[0])
+            label           = model.names[cls_id]
+            x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
+            x_center        = (x1 + x2) / 2
+            area            = (x2 - x1) * (y2 - y1)
+
+            # Determine direction
+            if x_center < FRAME_WIDTH * 0.33:
+                direction = "on your left"
+            elif x_center > FRAME_WIDTH * 0.66:
+                direction = "on your right"
             else:
-                if last_said != "":
-                    print(f"NOTHING [{time.strftime('%H:%M:%S')}]")
-                    last_said = ""
-            
-            last_detection_time = current_time
-        
-        time.sleep(0.5)
+                direction = "straight ahead"
+
+            threshold = DISTANCE_THRESHOLDS.get(label.lower(), 5000)
+            is_close  = area > threshold
+            key       = f"{label}_{direction}"
+
+            if key in seen_keys:
+                continue    # skip duplicates
+            seen_keys.add(key)
+
+            if is_close:
+                close_alerts.append(f"{label} {direction}")
+                print(f"[CLOSE] {label} | {direction} | area={int(area)}")
+            else:
+                far_alerts.append(f"{label} {direction}")
+                print(f"[FAR]   {label} | {direction} | area={int(area)}")
+
+        # ── Speak close objects (urgent — always first) ───
+        if close_alerts and (now - last_close_time > DETECTION_DELAY):
+            msg = " and ".join(close_alerts[:2])
+            if msg != last_close_msg or (now - last_close_time > DETECTION_DELAY * 2):
+                speak(msg, urgent=True)
+                print(f"[ALERT-CLOSE] {msg}")
+                last_close_msg  = msg
+                last_close_time = now
+
+        # ── Speak far objects (normal — only when urgent empty) ──
+        if far_alerts and (now - last_far_time > FAR_DELAY):
+            # Only speak far objects if no close danger right now
+            if not close_alerts:
+                msg = " and ".join(far_alerts[:2])
+                if msg != last_far_msg:
+                    speak(msg, urgent=False)
+                    print(f"[ALERT-FAR] {msg}")
+                    last_far_msg  = msg
+                    last_far_time = now
+
+        # ── OCR every 20 processed frames ─────────────────
+        if frame_count % 60 == 0 and (now - last_ocr_time > OCR_DELAY):
+            # Only run OCR when scene is clear of close objects
+            if not close_alerts:
+                ocr_text = get_text(frame)
+                if ocr_text:
+                    speak(f"Sign reads {ocr_text}", urgent=False)
+                    print(f"[OCR] {ocr_text}")
+                    last_ocr_time = now
+
+        # ── Status log every 60 processed frames ──────────
+        if frame_count % 180 == 0:
+            with _bt_lock:
+                bt_connected = _bt_client_sock is not None
+            bt_status = "Phone connected ✅" if bt_connected else "Waiting for phone ⏳"
+            print(
+                f"[INFO] frame={frame_count} | "
+                f"objects={len(results[0].boxes)} | "
+                f"urgent_q={_urgent_queue.qsize()} | "
+                f"normal_q={_normal_queue.qsize()} | "
+                f"BT={bt_status}"
+            )
 
 except KeyboardInterrupt:
-    print("\n\nStopped by user")
+    print("\n[INFO] Stopped by user.")
 
 finally:
-    # Stop ultrasonic thread
-    running = False
-    if ultrasonic_thread:
-        ultrasonic_thread.join(timeout=2)
-    
-    # Cleanup GPIO
-    if GPIO_AVAILABLE and ULTRASONIC_ENABLED:
+    print("[INFO] Shutting down...")
+
+    # Stop speech worker
+    try:
+        _urgent_queue.put_nowait(None)
+    except queue.Full:
+        pass
+
+    # Stop camera
+    try:
+        picam2.close()
+    except Exception:
+        pass
+
+    # Clean GPIO
+    try:
         GPIO.cleanup()
-        print("GPIO cleaned up")
-    
-    # Delete temp files
-    temp_files = ['temp_frame.jpg'] + [f for f in os.listdir('.') if f.startswith('temp_speech_')]
-    for f in temp_files:
+    except Exception:
+        pass
+
+    # Close Bluetooth
+    with _bt_lock:
+        if _bt_client_sock:
+            try:
+                _bt_client_sock.close()
+            except Exception:
+                pass
+        _bt_client_sock = None
+
+    if _bt_server_sock:
         try:
-            if os.path.exists(f):
-                os.remove(f)
-        except:
+            _bt_server_sock.close()
+        except Exception:
             pass
-    
-    print(f"Completed - {detection_count} detections performed")
-    print("Goodbye!")
+
+    print("[INFO] Shutdown complete.")
